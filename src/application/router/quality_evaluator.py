@@ -2,15 +2,15 @@ import json
 import os
 import re
 from typing import Dict
-from infrastructure.transformers_engine.models_handler import ModelsHandler
-from infrastructure.transformers_engine.model_catalog import ModelComplexity
+from application.router.ports import TextGenerator
+from application.router.model_types import ModelComplexity
 from application.router.hallucination_detector import HallucinationDetector
 
 class QualityEvaluator:
     """
     Evaluates the quality of a model's response using local heuristics and models.
     """
-    def __init__(self, models_handler: ModelsHandler) -> None:
+    def __init__(self, models_handler: TextGenerator) -> None:
         self.models_handler = models_handler
         self.enable_hallucination_detection = os.getenv("ENABLE_HALLUCINATION_DETECTION", "1").lower() in (
             "1",

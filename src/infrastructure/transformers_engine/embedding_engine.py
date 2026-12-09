@@ -1,3 +1,5 @@
+import os
+
 import torch
 from transformers import AutoTokenizer, AutoModel
 import numpy as np
@@ -9,7 +11,7 @@ class EmbeddingEngine:
     Used for topic detection and vector similarity.
     """
     def __init__(self, model_id: str = "sentence-transformers/all-MiniLM-L6-v2") -> None:
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = os.getenv("YAGUARETE_EMBEDDING_DEVICE", "cuda:0" if torch.cuda.is_available() else "cpu")
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
         self.model = AutoModel.from_pretrained(model_id).to(self.device)
         print(f"[INFO] Embedding engine initialized on {self.device}")

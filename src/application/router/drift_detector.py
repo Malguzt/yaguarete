@@ -2,11 +2,7 @@ import os
 import time
 from typing import Optional
 
-from infrastructure.observability.metrics import (
-    ROUTER_MODEL_COOLDOWN,
-    ROUTER_MODEL_DRIFT_EVENTS_TOTAL,
-    ROUTER_MODEL_DRIFT_SCORE,
-)
+from application.router.ports import DriftMetrics, DriftStats
 
 
 class DriftDetector:
@@ -14,8 +10,9 @@ class DriftDetector:
     Detects short-term degradation vs baseline and applies temporary cooldown.
     """
 
-    def __init__(self, stats_repo) -> None:
+    def __init__(self, stats_repo: DriftStats, metrics: DriftMetrics) -> None:
         self.stats_repo = stats_repo
+        self.metrics = metrics
         self.enabled = os.getenv("ENABLE_DRIFT_DETECTION", "1").lower() in ("1", "true", "yes")
         self.threshold = float(os.getenv("ROUTER_DRIFT_THRESHOLD", "-0.20"))
         self.cooldown_minutes = max(1, int(os.getenv("ROUTER_DRIFT_COOLDOWN_MINUTES", "15")))
@@ -34,16 +31,16 @@ class DriftDetector:
             return False
         if time.time() >= until:
             self._cooldown_until.pop(model_id, None)
-            ROUTER_MODEL_COOLDOWN.labels(model_id=model_id).set(0)
-            ROUTER_MODEL_DRIFT_EVENTS_TOTAL.labels(model_id=model_id, event="cooldown_expired").inc()
+            self.metrics.set_cooldown(model_id, False)
+            self.metrics.drift_event(model_id, "cooldown_expired")
             return False
         return True
 
     def _set_cooldown(self, model_id: str, reason: str) -> None:
         until = time.time() + (self.cooldown_minutes * 60.0)
         self._cooldown_until[model_id] = until
-        ROUTER_MODEL_COOLDOWN.labels(model_id=model_id).set(1)
-        ROUTER_MODEL_DRIFT_EVENTS_TOTAL.labels(model_id=model_id, event=f"cooldown_{reason}").inc()
+        self.metrics.set_cooldown(model_id, True)
+        self.metrics.drift_event(model_id, f"cooldown_{reason}")
         print(
             f"[WARNING] Drift cooldown for {model_id}: {self.cooldown_minutes}m "
             f"(reason={reason})"
@@ -71,8 +68,8 @@ class DriftDetector:
             return None
 
         drift_delta = float(stats["drift_delta"])
-        ROUTER_MODEL_DRIFT_SCORE.labels(model_id=model_id).set(drift_delta)
-        ROUTER_MODEL_COOLDOWN.labels(model_id=model_id).set(0)
+        self.metrics.set_drift(model_id, drift_delta)
+        self.metrics.set_cooldown(model_id, False)
 
         recent_count = int(stats["recent_count"])
         baseline_count = int(stats["baseline_count"])

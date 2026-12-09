@@ -1,8 +1,16 @@
+import logging
 import os
 from datetime import datetime, timezone, timedelta
 from typing import Any
 
 import requests
+
+
+logger = logging.getLogger(__name__)
+
+
+class InvalidPhoenixResponse(ValueError):
+    """Phoenix returned an invalid REST envelope or record."""
 
 
 class PhoenixLogsRepository:
@@ -16,30 +24,38 @@ class PhoenixLogsRepository:
         self.timeout_seconds = float(os.getenv("PHOENIX_API_TIMEOUT_SEC", "3.0"))
         self.project_identifier = os.getenv("PHOENIX_PROJECT_IDENTIFIER", "").strip()
 
-    def _get_json(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        response = requests.get(
-            f"{self.base_url}{path}",
-            params=params or {},
-            timeout=self.timeout_seconds,
-        )
+    def _get_page(self, path: str, params: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
+        response = requests.get(f"{self.base_url}{path}", params=params, timeout=self.timeout_seconds)
         response.raise_for_status()
-        payload = response.json()
-        return payload if isinstance(payload, dict) else {}
+        try:
+            payload = response.json()
+        except ValueError as error:
+            raise InvalidPhoenixResponse("Phoenix returned malformed JSON") from error
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            raise InvalidPhoenixResponse("Phoenix response requires a data array")
+        rows = payload["data"]
+        if any(not isinstance(row, dict) for row in rows):
+            raise InvalidPhoenixResponse("Phoenix response rows must be objects")
+        cursor = payload.get("next_cursor")
+        if cursor is not None and not isinstance(cursor, str):
+            raise InvalidPhoenixResponse("Phoenix cursor must be text or null")
+        return rows, (cursor.strip() or None) if cursor is not None else None
 
     def _resolve_project_identifier(self) -> str | None:
         if self.project_identifier:
             return self.project_identifier
         try:
-            payload = self._get_json("/v1/projects", params={"limit": 1})
-            rows = payload.get("data", [])
-            if isinstance(rows, list) and rows:
-                first = rows[0] if isinstance(rows[0], dict) else {}
-                pid = str(first.get("id", "")).strip()
-                if pid:
-                    self.project_identifier = pid
-                    return pid
-        except Exception as e:
-            print(f"[WARNING] Failed to resolve Phoenix project identifier: {e}")
+            rows, _ = self._get_page("/v1/projects", {"limit": 1})
+            if rows:
+                identifier = rows[0].get("id")
+                if not isinstance(identifier, (str, int)) or isinstance(identifier, bool) or not str(identifier).strip():
+                    raise InvalidPhoenixResponse("Phoenix project requires an identifier")
+                self.project_identifier = str(identifier).strip()
+                return self.project_identifier
+        except InvalidPhoenixResponse:
+            logger.warning("Invalid Phoenix project response", exc_info=True)
+        except requests.RequestException:
+            logger.warning("Phoenix project request failed", exc_info=True)
         return None
 
     @staticmethod
@@ -73,31 +89,24 @@ class PhoenixLogsRepository:
             if cursor:
                 params["cursor"] = cursor
             try:
-                payload = self._get_json(f"/v1/projects/{project_id}/spans", params=params)
-            except Exception as e:
-                print(f"[WARNING] Failed to fetch Phoenix spans: {e}")
+                rows, cursor = self._get_page(f"/v1/projects/{project_id}/spans", params)
+                for row in rows:
+                    attributes = row.get("attributes", {})
+                    if not isinstance(attributes, dict):
+                        raise InvalidPhoenixResponse("Phoenix span attributes must be an object")
+                    request_id = attributes.get("yaguarete.request_id")
+                    if request_id is not None and not isinstance(request_id, str):
+                        raise InvalidPhoenixResponse("Phoenix span request ID must be text")
+                    if request_id and request_id.strip() in request_ids:
+                        found[request_id.strip()] = row
+            except InvalidPhoenixResponse:
+                logger.warning("Invalid Phoenix spans response", exc_info=True)
                 break
-
-            rows = payload.get("data", [])
-            if not isinstance(rows, list) or not rows:
+            except requests.RequestException:
+                logger.warning("Phoenix spans request failed", exc_info=True)
                 break
-
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                attributes = row.get("attributes", {})
-                if not isinstance(attributes, dict):
-                    continue
-                request_id = str(attributes.get("yaguarete.request_id", "")).strip()
-                if not request_id or request_id not in request_ids:
-                    continue
-                found[request_id] = row
-
-            if len(found) == len(request_ids):
+            if not rows or len(found) == len(request_ids):
                 break
-
-            next_cursor = payload.get("next_cursor")
-            cursor = str(next_cursor).strip() if next_cursor is not None else None
             if not cursor:
                 break
 

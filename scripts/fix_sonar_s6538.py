@@ -1,92 +1,41 @@
 #!/usr/bin/env python3
-"""
-Script para agregar type hints básicos a funciones sin return type.
-"""
+"""Propose None annotations only for unannotated functions without a value return."""
 
-import os
-import re
-from pathlib import Path
+import ast
+import io
+import tokenize
 
-def add_return_type_hints(file_path):
-    """Agrega type hints básicos a funciones"""
-    with open(file_path, 'r') as f:
-        lines = f.readlines()
-    
-    modified = False
-    new_lines = []
-    i = 0
-    
-    while i < len(lines):
-        line = lines[i]
-        
-        # Detectar definición de función: def nombre(...):
-        if re.match(r'^\s*def\s+\w+\s*\(', line):
-            # Verificar si ya tiene return type
-            if ' -> ' not in line:
-                # Analizar qué retorna la función
-                # Por ahora, agregar -> None como default si es obvio
-                
-                # Buscar si retorna algo en los próximos 20 líneas
-                has_return = False
-                has_explicit_return = False
-                for j in range(i + 1, min(i + 30, len(lines))):
-                    if re.search(r'\breturn\s+\S', lines[j]):
-                        has_explicit_return = True
-                        break
-                    if lines[j].strip().startswith('def ') or lines[j].strip().startswith('class '):
-                        break
-                
-                # Si es una función que retorna explícitamente, agregar -> Any
-                # Si es solo procedimiento (sin return o solo return), agregar -> None
-                if has_explicit_return:
-                    # Agregar -> Any
-                    line = line.rstrip(':\n') + ' -> Any:\n'
-                    modified = True
-                else:
-                    # Agregar -> None
-                    line = line.rstrip(':\n') + ' -> None:\n'
-                    modified = True
-        
-        new_lines.append(line)
-        i += 1
-    
-    if modified:
-        # Agregar import de typing.Any si es necesario
-        content = ''.join(new_lines)
-        if ' -> Any' in content and 'from typing import' in content:
-            content = re.sub(
-                r'from typing import ([^\n]+)',
-                lambda m: f"from typing import {m.group(1)}, Any" if 'Any' not in m.group(1) else m.group(0),
-                content,
-                count=1
-            )
-        elif ' -> Any' in content:
-            # Agregar import
-            lines = content.split('\n')
-            for idx, l in enumerate(lines):
-                if l.startswith('import ') or l.startswith('from '):
-                    lines.insert(idx, 'from typing import Any')
-                    break
-            content = '\n'.join(lines)
-        
-        with open(file_path, 'w') as f:
-            f.write(content)
-        return True
+from source_rewrite import run
+
+
+def value_return_or_yield(function):
+    nodes = list(function.body)
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(node, (ast.Yield, ast.YieldFrom)) or isinstance(node, ast.Return) and node.value is not None:
+            return True
+        nodes.extend(ast.iter_child_nodes(node))
     return False
 
-def main():
-    src_dir = Path("src")
-    fixed_files = []
-    
-    for py_file in src_dir.rglob("*.py"):
-        if add_return_type_hints(str(py_file)):
-            fixed_files.append(str(py_file))
-            print(f"✅ Arreglado: {py_file}")
-    
-    if fixed_files:
-        print(f"\n✓ Se agregaron type hints a {len(fixed_files)} archivos")
-    else:
-        print("No se encontraron funciones sin type hints")
+
+def add_procedure_annotations(_path, source):
+    lines = source.splitlines(keepends=True)
+    nodes = [node for node in ast.walk(ast.parse(source, type_comments=True))
+             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+             and node.returns is None and node.type_comment is None
+             and node.lineno < node.body[0].lineno and not value_return_or_yield(node)]
+    tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    for node in sorted(nodes, key=lambda item: item.lineno, reverse=True):
+        # The last colon before the body is the signature delimiter.
+        candidates = [item for item in tokens if item.string == ":" and item.type == tokenize.OP
+                      and node.lineno <= item.start[0] < node.body[0].lineno]
+        if candidates:
+            row, column = candidates[-1].start
+            lines[row - 1] = lines[row - 1][:column] + " -> None" + lines[row - 1][column:]
+    return "".join(lines)
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run(add_procedure_annotations))

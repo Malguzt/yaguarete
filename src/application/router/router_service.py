@@ -1,32 +1,30 @@
-import uuid
-import time
 import os
-from typing import List, Dict, Optional, Any
-from infrastructure.transformers_engine.model_catalog import ModelCatalog, ModelComplexity, ModelSpecialty
-from infrastructure.repositories.router_stats_repository import RouterStatsRepository
-from infrastructure.transformers_engine.embedding_engine import EmbeddingEngine
-from application.router.cognitive_planner import CognitivePlanner
+from typing import Dict, Optional
 from application.router.drift_detector import DriftDetector
+from application.router.model_types import ModelComplexity, ModelDefinition, ModelSpecialty
+from application.router.ports import Catalog, RoutingStats, Similarity, DriftMetrics
+
 
 class RouterService:
     """
     Advanced router that selects the best model for a given request.
     Considers: topic, stats, cognitive load, and session history.
     """
-    def __init__(self, stats_repo: RouterStatsRepository, embedding_engine: EmbeddingEngine) -> None:
-        self.catalog = ModelCatalog()
+    def __init__(self, stats_repo: RoutingStats, embedding_engine: Similarity,
+                 catalog: Catalog, drift_metrics: DriftMetrics) -> None:
+        self.catalog = catalog
         self.stats_repo = stats_repo
         self.embedding_engine = embedding_engine
         self.allow_remote = os.getenv("ROUTER_ALLOW_REMOTE_MODELS", "false").lower() in ("1", "true", "yes")
-        self.drift_detector = DriftDetector(stats_repo=stats_repo)
+        self.drift_detector = DriftDetector(stats_repo, drift_metrics)
 
-    def route_request(self, prompt: str, session_id: str, embedding: list[float]) -> str:
+    def route_request(self, prompt: str, session_id: str, embedding: list[float], *, rag: bool = False, remote_available: bool = True) -> str:
         # 1. Similarity-Based Performance Analysis (k-NN)
         # Find how models performed on semantically similar requests in the past
         similar_performance = self.stats_repo.get_similar_performance(embedding)
         
         # 2. Check session history for immediate feedback (repreguntas similares)
-        last_input = self.stats_repo.get_last_session_input(session_id)
+        last_input = None if rag else self.stats_repo.get_last_session_input(session_id)
         if last_input:
             similarity = self.embedding_engine.cosine_similarity(embedding, last_input["embedding"])
             if similarity > 0.85:
@@ -34,17 +32,21 @@ class RouterService:
                 self.stats_repo.penalize_last_request(session_id)
 
         # 3. Dynamic Selection based on Similar + Global stats
-        best_model = self._select_best_model(similar_performance)
+        best_model = self._select_best_model(similar_performance, rag=rag, remote_available=remote_available)
         
         # 4. Log session input for future distance checks
-        self.stats_repo.log_session_input(session_id, prompt, embedding)
+        if not rag:
+            self.stats_repo.log_session_input(session_id, prompt, embedding)
         
         return best_model.huggingface_id
 
-    def _select_best_model(self, similar_stats: dict[str, Dict]) -> Any:
-        all_models = self.catalog.get_generation_models(local_only=not self.allow_remote)
-        if self.allow_remote and not os.getenv("OPENROUTER_API_KEY", "").strip():
-            all_models = [m for m in all_models if not m.is_remote]
+    def _select_best_model(self, similar_stats: dict[str, Dict], *, rag: bool = False, remote_available: bool = True) -> ModelDefinition:
+        allow_remote = remote_available and (rag or self.allow_remote) and bool(os.getenv("OPENROUTER_API_KEY", "").strip())
+        all_models = self.catalog.get_generation_models(local_only=not allow_remote)
+        if rag:
+            # Use the conversational model preloaded for the RAG.
+            local_chat = self.catalog.get_rag_local_model()
+            all_models = [model for model in all_models if model.is_remote or model == local_chat]
         if not all_models:
             return self.catalog.get_default_model()
         

@@ -213,3 +213,12 @@ Para usarlo:
 
 ---
 Para más detalles sobre el algoritmo de enrutamiento, consulta [router_documentation.md](file:///home/jose/.gemini/antigravity/brain/c6e11bcb-8590-4413-8313-385a5a46575e/router_documentation.md).
+
+### Correctores locales de Sonar
+
+Instala Ruff con `python -m pip install -r requirements-dev.txt`. Los scripts
+`python scripts/fix_sonar_*.py` muestran un diff del árbol `src` por defecto.
+Puedes pasar uno o más archivos o directorios. Usa `--apply` después de revisar
+el diff. Se valida la sintaxis de todas las propuestas antes de escribir, y cada
+archivo se sustituye mediante una operación atómica. El corrector de sentencias
+usa el formateador de Ruff sobre los archivos seleccionados.

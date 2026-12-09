@@ -1,8 +1,8 @@
 import re
 from typing import Any
 
-from infrastructure.transformers_engine.model_catalog import ModelComplexity
-from infrastructure.transformers_engine.models_handler import ModelsHandler
+from application.router.model_types import ModelComplexity
+from application.router.ports import TextGenerator
 
 
 class HallucinationDetector:
@@ -12,7 +12,7 @@ class HallucinationDetector:
     - optional LLM fact-check as second pass
     """
 
-    def __init__(self, models_handler: ModelsHandler) -> None:
+    def __init__(self, models_handler: TextGenerator) -> None:
         self.models_handler = models_handler
         self.suspicious_patterns = [
             r"(seg[uú]n|afirma que|dice que|menciona que)\s+[^.]{20,}",

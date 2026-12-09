@@ -1,9 +1,13 @@
+import logging
 import sqlite3
 import os
 import json
 import numpy as np
 from datetime import datetime
 from typing import List, Dict, Optional
+
+logger = logging.getLogger(__name__)
+
 
 class RouterStatsRepository:
     """
@@ -210,13 +214,13 @@ class RouterStatsRepository:
             )
             conn.commit()
 
-            try:
-                from infrastructure.observability.metrics import ROUTER_FEEDBACK_ALPHA_CURRENT
+            if model_id:
+                try:
+                    from infrastructure.observability.metrics import ROUTER_FEEDBACK_ALPHA_CURRENT
 
-                if model_id:
                     ROUTER_FEEDBACK_ALPHA_CURRENT.labels(model_id=model_id).set(alpha)
-            except Exception:
-                pass
+                except (ImportError, ValueError):
+                    logger.warning("Feedback committed but alpha metric was unavailable", exc_info=True)
             return {
                 "old_effectiveness": current_effectiveness,
                 "new_effectiveness": new_effectiveness,

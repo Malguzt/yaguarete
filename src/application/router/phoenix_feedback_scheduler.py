@@ -4,8 +4,7 @@ import time
 from datetime import datetime, timezone, timedelta
 from typing import Any
 
-from infrastructure.observability.phoenix_logs_repository import PhoenixLogsRepository
-from infrastructure.transformers_engine.model_catalog import ModelCatalog
+from application.router.ports import Catalog, FeedbackMetrics, FeedbackStats, QualityAnalysis, SpanReader
 
 
 class PhoenixFeedbackScheduler:
@@ -14,10 +13,13 @@ class PhoenixFeedbackScheduler:
     responses from Phoenix logs to update router quality signals.
     """
 
-    def __init__(self, stats_repo, quality_evaluator) -> None:
+    def __init__(self, stats_repo: FeedbackStats, quality_evaluator: QualityAnalysis,
+                 spans: SpanReader, catalog: Catalog, metrics: FeedbackMetrics) -> None:
         self.stats_repo = stats_repo
         self.quality_evaluator = quality_evaluator
-        self.phoenix_repo = PhoenixLogsRepository()
+        self.phoenix_repo = spans
+        self.catalog = catalog
+        self.metrics = metrics
 
         self.idle_seconds = max(1.0, float(os.getenv("QUALITY_IDLE_SECONDS", "1.0")))
         self.loop_interval_seconds = max(0.2, float(os.getenv("QUALITY_LOOP_INTERVAL_SEC", "0.5")))
@@ -44,7 +46,7 @@ class PhoenixFeedbackScheduler:
     def stop(self) -> None:
         self._stop_event.set()
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
+            self._thread.join()
 
     def register_completed_request(self, request_id: str, model_id: str, duration_ms: float) -> None:
         with self._lock:
@@ -62,8 +64,7 @@ class PhoenixFeedbackScheduler:
             return (time.time() - self._last_request_completed_at) >= self.idle_seconds
 
     def _best_local_model_id(self) -> str | None:
-        catalog = ModelCatalog()
-        local_generation_models = catalog.get_generation_models(local_only=True)
+        local_generation_models = self.catalog.get_generation_models(local_only=True)
         if not local_generation_models:
             return None
         # Catalog order already reflects llmfit ranking replacement when enabled.
@@ -120,12 +121,6 @@ class PhoenixFeedbackScheduler:
                 pending_payload = self._pending.pop(request_id, None)
 
             if pending_payload:
-                from infrastructure.observability.metrics import (
-                    ROUTER_MODEL_EFFECTIVENESS,
-                    ROUTER_AVG_TIME_PER_CHAR,
-                    ROUTER_HALLUCINATION_SCORE,
-                )
-
                 model_id = str(pending_payload.get("model_id", "unknown"))
                 duration_ms = float(pending_payload.get("duration_ms", 0.0))
                 combined_eff = (
@@ -133,10 +128,9 @@ class PhoenixFeedbackScheduler:
                     + (quality_scores["format_score"] * 0.3)
                     + (quality_scores["density_score"] * 0.2)
                 )
-                ROUTER_MODEL_EFFECTIVENESS.labels(model_id=model_id).set(combined_eff)
-                ROUTER_AVG_TIME_PER_CHAR.labels(model_id=model_id).set(duration_ms / max(len(prompt), 1))
-                ROUTER_HALLUCINATION_SCORE.labels(model_id=model_id).set(
-                    float(quality_scores.get("hallucination_score", 1.0))
+                self.metrics.record_quality(
+                    model_id, combined_eff, duration_ms / max(len(prompt), 1),
+                    float(quality_scores.get("hallucination_score", 1.0)),
                 )
 
     def _run_loop(self) -> None:

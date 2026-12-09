@@ -1,6 +1,8 @@
+import logging
 import threading
 from typing import Dict
 from huggingface_hub import HfApi, snapshot_download, hf_hub_download
+from huggingface_hub.errors import LocalEntryNotFoundError
 from infrastructure.observability.metrics import (
     MODEL_DOWNLOAD_DOWNLOADED_BYTES,
     MODEL_DOWNLOAD_EVENTS_TOTAL,
@@ -11,6 +13,9 @@ from infrastructure.observability.metrics import (
     MODEL_DOWNLOAD_STATUS_INFO,
     MODEL_DOWNLOAD_TOTAL_BYTES,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class ModelArtifactManager:
@@ -57,36 +62,34 @@ class ModelArtifactManager:
                 status=status,
             ).set(1 if status == current_status else 0)
 
-    def try_local_fallback(self, model_id: str) -> bool:
+    @staticmethod
+    def _is_cached(model_id: str) -> bool:
         try:
-            snapshot_download(
-                repo_id=model_id,
-                local_files_only=True,
-            )
-            self._set_download_progress(model_id, files_completed=1, files_total=1, downloaded_bytes=1, total_bytes=1)
-            self._set_download_status(model_id, "success")
-            MODEL_DOWNLOAD_EVENTS_TOTAL.labels(model_id=model_id, node=self.node_name, status="fallback_local").inc()
-            return True
-        except Exception:
+            snapshot_download(repo_id=model_id, local_files_only=True)
+        except LocalEntryNotFoundError:
+            logger.info("Local snapshot unavailable for %s", model_id)
+            return False
+        return True
+
+    def _mark_cached(self, model_id: str, event: str) -> None:
+        self._set_download_progress(model_id, files_completed=1, files_total=1, downloaded_bytes=1, total_bytes=1)
+        MODEL_DOWNLOAD_IN_PROGRESS.labels(model_id=model_id, node=self.node_name).set(0)
+        self._set_download_status(model_id, "success")
+        MODEL_DOWNLOAD_EVENTS_TOTAL.labels(model_id=model_id, node=self.node_name, status=event).inc()
+
+    def try_local_fallback(self, model_id: str) -> bool:
+        if not self._is_cached(model_id):
             self._set_download_status(model_id, "error")
             return False
+        self._mark_cached(model_id, "fallback_local")
+        return True
 
     def ensure_local_artifacts(self, model_id: str) -> None:
         download_lock = self._get_download_lock(model_id)
         with download_lock:
-            # Fast path: already local.
-            try:
-                snapshot_download(
-                    repo_id=model_id,
-                    local_files_only=True,
-                )
-                self._set_download_progress(model_id, files_completed=1, files_total=1, downloaded_bytes=1, total_bytes=1)
-                MODEL_DOWNLOAD_IN_PROGRESS.labels(model_id=model_id, node=self.node_name).set(0)
-                self._set_download_status(model_id, "success")
-                MODEL_DOWNLOAD_EVENTS_TOTAL.labels(model_id=model_id, node=self.node_name, status="cache_hit").inc()
+            if self._is_cached(model_id):
+                self._mark_cached(model_id, "cache_hit")
                 return
-            except Exception:
-                pass
 
             MODEL_DOWNLOAD_EVENTS_TOTAL.labels(model_id=model_id, node=self.node_name, status="started").inc()
             MODEL_DOWNLOAD_IN_PROGRESS.labels(model_id=model_id, node=self.node_name).set(1)

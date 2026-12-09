@@ -1,4 +1,5 @@
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, StoppingCriteria, StoppingCriteriaList
+import json
 import os
 import threading
 import torch
@@ -12,12 +13,10 @@ from typing import Optional, Dict, Any
 from requests.exceptions import ConnectionError
 
 from .hardware_profiler import HardwareProfiler
-from .model_catalog import ModelCatalog, ModelComplexity, ModelProvider, ModelSpecialty
-from .model_router import ModelRouter
+from .model_catalog import ModelCatalog, ModelComplexity, ModelSpecialty
 from .model_size_estimator import ModelMemoryPredictor
 from .model_artifact_manager import ModelArtifactManager
 from .model_runtime_loader import ModelRuntimeLoader
-from .openrouter_client import OpenRouterClient
 from infrastructure.observability.metrics import (
     MODEL_ACTIVE_REQUESTS,
     MODEL_CACHE_SIZE,
@@ -34,19 +33,31 @@ class TimeoutException(Exception):
     pass
 
 
+class CompleteResearchDecision(StoppingCriteria):
+    def __init__(self, tokenizer, prompt_length: int):
+        self.tokenizer = tokenizer
+        self.prompt_length = prompt_length
+        self.decoder = json.JSONDecoder()
+
+    def __call__(self, input_ids, scores, **kwargs):
+        length = input_ids.shape[1] - self.prompt_length
+        if length < 8 or length % 8:
+            return False
+        text = self.tokenizer.decode(input_ids[0, self.prompt_length:], skip_special_tokens=True)
+        start = text.find("{")
+        if start < 0 or "}" not in text:
+            return False
+        try:
+            result, _ = self.decoder.raw_decode(text[start:])
+        except ValueError:
+            return False
+        return isinstance(result, dict) and result.get("action") in ("search", "answer", "stop")
+
+
 class ModelsHandler:
-    _instance = None
-
-    def __new__(cls, *args, **kwargs) -> Any:
-        if not cls._instance:
-            cls._instance = super(ModelsHandler, cls).__new__(cls)
-            cls._instance._initialized = False
-        return cls._instance
-
     def __init__(self) -> None:
-        if self._initialized:
-            return
-        self._initialized = True
+        self._preload_thread: threading.Thread | None = None
+        self._closing = threading.Event()
 
         # Protects model/tokenizer caches and shared metadata.
         self._cache_lock = threading.RLock()
@@ -58,7 +69,6 @@ class ModelsHandler:
         memory_margin_percent = float(os.getenv("MODEL_MEMORY_MARGIN_PERCENT", "0.20"))
         self.profiler = HardwareProfiler(memory_margin_percent=memory_margin_percent)
         self.catalog = ModelCatalog()
-        self.router = ModelRouter(self.catalog)
         self.predictor = ModelMemoryPredictor(catalog=self.catalog)
 
         self.artifact_manager = ModelArtifactManager(node_name=NODE_NAME)
@@ -73,8 +83,6 @@ class ModelsHandler:
         self._blocked_models_until: dict[str, float] = {}
         self.model_failure_cooldown_sec = max(30.0, float(os.getenv("MODEL_FAILURE_COOLDOWN_SEC", "300")))
 
-        # OpenRouter client (lazy initialization)
-        self._openrouter_client: Optional[OpenRouterClient] = None
         self.enable_lru_eviction = os.getenv("ENABLE_LRU_EVICTION", "1") == "1"
         self.force_unload_all_for_large = os.getenv("FORCE_UNLOAD_ALL_FOR_LARGE", "0") == "1"
         self.vram_admission_buffer_gb = float(os.getenv("VRAM_ADMISSION_BUFFER_GB", "0.35"))
@@ -95,17 +103,6 @@ class ModelsHandler:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-
-    def _get_openrouter_client(self) -> OpenRouterClient:
-        """Get or create OpenRouter client (lazy initialization)."""
-        if self._openrouter_client is None:
-            try:
-                self._openrouter_client = OpenRouterClient()
-                print("[INFO] OpenRouter client initialized")
-            except ValueError as e:
-                print(f"[WARNING] OpenRouter not configured: {e}")
-                raise
-        return self._openrouter_client
 
     def _complexity_label_for_model(self, huggingface_id: str) -> str:
         for model_def in self.catalog.models:
@@ -279,22 +276,21 @@ class ModelsHandler:
 
         def _preload_worker() -> None:
             try:
-                preload_candidates = []
-                available_vram = self.profiler.get_total_available_vram_gb()
-
-                # Only preload medium models when there is enough safe VRAM.
-                if torch.cuda.is_available() and available_vram >= 12.0:
-                    preload_candidates.extend([
-                        ("Qwen/Qwen2.5-7B-Instruct", ModelComplexity.MEDIUM),
-                        ("Qwen/Qwen2.5-Coder-7B", ModelComplexity.MEDIUM),
-                    ])
-
                 small_default = self.catalog.find_best_local_model(
-                    ModelComplexity.SMALL,
-                    ModelSpecialty.CHAT,
+                    ModelComplexity.SMALL, ModelSpecialty.CHAT,
                 )
-                if small_default is not None:
-                    preload_candidates.append((small_default.huggingface_id, small_default.complexity))
+                preload_candidates = []
+                if os.getenv("RAG_LOCAL_MODEL", "").strip():
+                    preferred = self.catalog.get_rag_local_model()
+                    preload_candidates.append((preferred.huggingface_id, preferred.complexity))
+                else:
+                    if torch.cuda.is_available() and self.profiler.get_total_available_vram_gb() >= 12.0:
+                        preload_candidates.extend([
+                            ("Qwen/Qwen2.5-7B-Instruct", ModelComplexity.MEDIUM),
+                            ("Qwen/Qwen2.5-Coder-7B", ModelComplexity.MEDIUM),
+                        ])
+                    if small_default is not None:
+                        preload_candidates.append((small_default.huggingface_id, small_default.complexity))
 
                 deduped_candidates = []
                 seen = set()
@@ -307,6 +303,8 @@ class ModelsHandler:
 
                 success_count = 0
                 for model_id, complexity in preload_candidates:
+                    if self._closing.is_set():
+                        return
                     try:
                         print(f"[DEBUG] Preloading model: {model_id} ({complexity.value})")
                         self.get_model_and_tokenizer(model_id, complexity)
@@ -314,7 +312,7 @@ class ModelsHandler:
                     except Exception as model_err:
                         print(f"[WARNING] Preload model failed ({model_id}): {model_err}")
 
-                if success_count == 0 and small_default is not None and torch.cuda.is_available():
+                if not self._closing.is_set() and success_count == 0 and small_default is not None and torch.cuda.is_available():
                     try:
                         print("[WARNING] Falling back to SMALL preload due to previous failures...")
                         self.get_model_and_tokenizer(small_default.huggingface_id, small_default.complexity)
@@ -328,8 +326,14 @@ class ModelsHandler:
                 print(f"[ERROR] Preload failed: {e}")
                 self._preload_done = True
 
-        preload_thread = threading.Thread(target=_preload_worker, daemon=True, name="ModelPreloader")
-        preload_thread.start()
+        self._preload_thread = threading.Thread(target=_preload_worker, daemon=True, name="ModelPreloader")
+        self._preload_thread.start()
+
+    def close(self) -> None:
+        self._closing.set()
+        if self._preload_thread is not None:
+            self._preload_thread.join()
+        self._unload_all_models()
 
     def _unload_all_models(self) -> None:
         """Unload all currently loaded models to free memory."""
@@ -496,9 +500,10 @@ class ModelsHandler:
         model_id: Optional[str] = None,
         max_new_tokens: Optional[int] = None,
         temperature: float = 0.7,
+        rag_chat: bool = False,
     ) -> str:
         """
-        Generate text using the appropriate model (local or remote via OpenRouter).
+        Generate text on the local model selected by the inference policy.
         Uses a per-device lock to allow parallel generation across multiple GPUs.
         """
         print("[DEBUG] generate_text() called")
@@ -511,14 +516,9 @@ class ModelsHandler:
         device_lock = None
         lock_acquired = False
         try:
-            if model_id:
-                model_def = self.catalog.get_model(model_id)
-                if model_def is None:
-                    raise ValueError(f"Unknown model_id: {model_id}")
-                if not model_def.supports_generation:
-                    raise ValueError(f"Model {model_id} does not support text generation")
-            else:
-                model_def = self.router.route_prompt(prompt, required_complexity)
+            model_def = self.catalog.get_model(model_id) if model_id else self.catalog.get_default_model()
+            if not model_def or not model_def.supports_generation or model_def.is_remote:
+                raise ValueError(f"Unsupported local model: {model_id}")
             selected_model_id = model_def.huggingface_id
             selected_complexity = model_def.complexity.value
             selected_complexity_enum = model_def.complexity
@@ -529,34 +529,6 @@ class ModelsHandler:
                 complexity=selected_complexity,
                 specialty=model_def.specialty.value,
             ).inc()
-
-            # --- OPENROUTER HANDLING ---
-            if model_def.is_remote:
-                print(f"[INFO] Using remote model via OpenRouter: {selected_model_id}")
-                try:
-                    openrouter = self._get_openrouter_client()
-                    response_text = openrouter.generate_text(
-                        prompt=prompt,
-                        model_id=selected_model_id,
-                        max_tokens=max_new_tokens or 128,
-                        temperature=temperature,
-                    )
-                    generation_status = "success"
-                    return response_text
-                except ValueError:
-                    print(f"[WARNING] OpenRouter API key not configured, falling back to local models")
-                    # Fall through to local model logic
-                except Exception as e:
-                    print(f"[ERROR] OpenRouter call failed: {e}, attempting fallback to local model")
-                    # Fall through to local model logic
-                fallback_model = self.catalog.find_best_local_model(model_def.complexity, model_def.specialty)
-                if fallback_model is None:
-                    fallback_model = self.catalog.get_default_model()
-                print(f"[INFO] Falling back to local model: {fallback_model.huggingface_id}")
-                model_def = fallback_model
-                selected_model_id = model_def.huggingface_id
-                selected_complexity = model_def.complexity.value
-                selected_complexity_enum = model_def.complexity
 
             if self._is_model_temporarily_blocked(model_def.huggingface_id):
                 fallback_model = self._pick_local_fallback(
@@ -651,36 +623,53 @@ class ModelsHandler:
             if not clean_prompt:
                 clean_prompt = "Hello"
 
-            inputs = tokenizer(clean_prompt, return_tensors="pt", max_length=512, truncation=True)
+            if rag_chat and tokenizer.chat_template:
+                clean_prompt = tokenizer.apply_chat_template(
+                    [{"role": "user", "content": clean_prompt}], tokenize=False, add_generation_prompt=True,
+                )
+            inputs = tokenizer(
+                clean_prompt, return_tensors="pt", max_length=4096 if rag_chat else 512,
+                truncation=True, add_special_tokens=not rag_chat or not tokenizer.chat_template,
+            )
 
             # Check if model uses device_map="auto" (multi-GPU distribution)
-            has_device_map = getattr(model, "hf_device_map", None) is not None
-            
-            if has_device_map:
-                # For models with device_map="auto", inputs should stay on CPU
-                # model.generate() will handle moving them to the correct device
-                print("[DEBUG] Model uses device_map='auto', keeping inputs on CPU for device distribution")
-                inputs = {k: v.to("cpu") for k, v in inputs.items()}
-            else:
-                # For single-device models, move inputs to the model's device
-                try:
-                    target_torch_device = next(model.parameters()).device
-                except Exception:
-                    target_torch_device = torch.device("cpu")
-                inputs = {k: v.to(target_torch_device) for k, v in inputs.items()}
+            try:
+                input_device = model.get_input_embeddings().weight.device
+                if input_device.type == "meta":
+                    input_device = model.device
+            except (AttributeError, StopIteration):
+                input_device = torch.device("cpu")
+            inputs = {key: value.to(input_device) for key, value in inputs.items()}
 
             pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
             max_tokens = max_new_tokens if max_new_tokens is not None else (40 if selected_complexity_enum == ModelComplexity.LARGE else 32)
-            max_tokens = max(8, min(int(max_tokens), 512))
+            max_tokens = max(8, min(int(max_tokens), 260 if rag_chat else 512))
 
-            with torch.no_grad():
-                outputs = model.generate(
-                    **inputs,
-                    max_new_tokens=max_tokens,
-                    do_sample=True,
-                    temperature=temperature,
-                    pad_token_id=pad_token_id,
-                )
+            research_options = {}
+            if rag_chat and prompt.startswith(("Planifica una investigación", "Investiga los PDF.")):
+                research_options["stopping_criteria"] = StoppingCriteriaList([
+                    CompleteResearchDecision(tokenizer, inputs["input_ids"].shape[1]),
+                ])
+
+            output_head = model.get_output_embeddings() if rag_chat else None
+            # Autoregressive generation only reads the final position's logits.
+            # Older Transformers releases project the entire prompt otherwise.
+            last_token_hook = output_head.register_forward_pre_hook(
+                lambda _module, args: (args[0][:, -1:, :], *args[1:])
+            ) if isinstance(output_head, torch.nn.Linear) else None
+            try:
+                with torch.no_grad():
+                    outputs = model.generate(
+                        **inputs,
+                        max_new_tokens=max_tokens,
+                        do_sample=not rag_chat,
+                        pad_token_id=pad_token_id,
+                        **research_options,
+                        **({"temperature": temperature} if not rag_chat else {}),
+                    )
+            finally:
+                if last_token_hook is not None:
+                    last_token_hook.remove()
 
             result = tokenizer.decode(outputs[0][inputs['input_ids'].shape[1]:], skip_special_tokens=True)
             self._free_memory()

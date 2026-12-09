@@ -189,6 +189,9 @@ class ModelRuntimeLoader:
 
     def _place_model(self, model: AutoModelForCausalLM, target_device: str, used_auto_device_map: bool) -> str:
         if used_auto_device_map or getattr(model, "hf_device_map", None):
+            placements = getattr(model, "hf_device_map", {}) or {}
+            devices = sorted({str(value) for value in placements.values()})
+            print(f"[INFO] Model layer devices: {devices}")
             return "auto"
         if target_device.startswith("cuda"):
             gpu_idx = self.parse_cuda_index(target_device) or 0
