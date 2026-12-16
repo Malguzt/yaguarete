@@ -19,6 +19,7 @@ from application.router.model_inference import ModelInference
 from application.router.phoenix_feedback_scheduler import PhoenixFeedbackScheduler
 from application.router.quality_evaluator import QualityEvaluator
 from application.router.router_service import RouterService
+from infrastructure.hybrid_completion import HybridCompletion
 from infrastructure.observability.hardware_metrics_collector import HardwareMetricsCollector
 from infrastructure.observability.metrics import NODE_NAME
 from infrastructure.observability.phoenix_logs_repository import PhoenixLogsRepository
@@ -112,7 +113,8 @@ class Runtime:
 
     def start(self):
         self.resources.callback(self.models_handler.close)
-        self.models_handler.preload_models()
+        if not os.getenv("YAGUARETE_LLAMA_CPP_URL", "").strip():
+            self.models_handler.preload_models()
         self.resources.callback(self.metrics_collector.stop)
         self.metrics_collector.start()
         self.resources.callback(self.phoenix_feedback_scheduler.stop)
@@ -134,7 +136,9 @@ def build_runtime():
     stats = RouterStatsRepository()
     embeddings = EmbeddingEngine()
     router = RouterService(stats, embeddings, catalog, metrics)
-    inference = ModelInference(catalog, ModelRouter(catalog), models, GeneralRemote())
+    hybrid_url = os.getenv("YAGUARETE_LLAMA_CPP_URL", "").strip()
+    hybrid = HybridCompletion(hybrid_url, float(os.getenv("YAGUARETE_LLAMA_CPP_TIMEOUT", "120"))) if hybrid_url else None
+    inference = ModelInference(catalog, ModelRouter(catalog), models, GeneralRemote(), hybrid)
     scheduler = PhoenixFeedbackScheduler(stats, QualityEvaluator(inference), PhoenixLogsRepository(), catalog, metrics)
     telemetry = setup_telemetry()
     resources = ExitStack()
@@ -144,6 +148,6 @@ def build_runtime():
     remote = RagRemote()
     remote_backup = (os.getenv("RAG_OPENROUTER_FALLBACK_MODEL", "openai/gpt-4o-mini").strip()
                      if os.getenv("OPENROUTER_API_KEY", "").strip() else "")
-    completions = CompletionPolicy(catalog, inference, remote, remote_backup)
+    completions = CompletionPolicy(catalog, inference, remote, remote_backup, hybrid)
     return Runtime(NODE_NAME, catalog, models, stats, embeddings, router, scheduler,
                    HardwareMetricsCollector(interval=5), remote, completions, tracer, resources)

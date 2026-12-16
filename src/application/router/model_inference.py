@@ -1,7 +1,7 @@
 import logging
 from typing import Protocol
 
-from application.router.completion_policy import CompletionCatalog, LocalCompletion
+from application.router.completion_policy import CompletionCatalog, HybridChat, LocalCompletion
 from application.router.model_types import ModelComplexity, ModelDefinition, ModelSpecialty
 
 logger = logging.getLogger(__name__)
@@ -24,11 +24,12 @@ class ModelInference:
     """Route a general generation request across local and OpenRouter adapters."""
 
     def __init__(self, catalog: InferenceCatalog, router: PromptRouter,
-                 local: LocalCompletion, remote: RemoteText):
+                 local: LocalCompletion, remote: RemoteText, hybrid: HybridChat | None = None):
         self.catalog = catalog
         self.router = router
         self.local = local
         self.remote = remote
+        self.hybrid = hybrid
 
     def generate_text(self, prompt: str, required_complexity: ModelComplexity | None = None,
                       model_id: str | None = None, max_new_tokens: int | None = None,
@@ -44,6 +45,8 @@ class ModelInference:
                                definition.huggingface_id, exc_info=True)
             definition = (self.catalog.find_best_local_model(definition.complexity, definition.specialty)
                           or self.catalog.get_default_model())
+        if self.hybrid and self.hybrid.supports(definition.huggingface_id):
+            return self.hybrid.complete([{"role": "user", "content": prompt}], max_new_tokens or 128, temperature)
         return self.local.generate_text(
             prompt, required_complexity=definition.complexity, model_id=definition.huggingface_id,
             max_new_tokens=max_new_tokens, temperature=temperature, rag_chat=rag_chat,

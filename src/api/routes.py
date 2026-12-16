@@ -250,6 +250,7 @@ def create_router(runtime):
                 completion = resources.completions.generate(
                     prompt, model_id, request.max_tokens, request.temperature, rag,
                     lambda identifier: span.set_attribute("yaguarete.model_id", identifier),
+                    messages=[{"role": message.role, "content": message.content} for message in request.messages],
                 )
                 model_id, response_text = completion.model_id, completion.text
 

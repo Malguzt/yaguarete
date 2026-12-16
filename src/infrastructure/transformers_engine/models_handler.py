@@ -17,6 +17,7 @@ from .model_catalog import ModelCatalog, ModelComplexity, ModelSpecialty
 from .model_size_estimator import ModelMemoryPredictor
 from .model_artifact_manager import ModelArtifactManager
 from .model_runtime_loader import ModelRuntimeLoader
+from .device_lock import acquire_device_lock
 from infrastructure.observability.metrics import (
     MODEL_ACTIVE_REQUESTS,
     MODEL_CACHE_SIZE,
@@ -613,7 +614,7 @@ class ModelsHandler:
 
             model_device_label = self.runtime_loader.infer_model_device(model)
             device_lock = self._get_device_lock(model_device_label)
-            lock_acquired = device_lock.acquire(timeout=8)
+            lock_acquired = acquire_device_lock(device_lock)
             if not lock_acquired:
                 generation_status = "timeout"
                 print(f"[WARNING] Device {model_device_label} is busy.")

@@ -203,6 +203,8 @@ Notas:
 - La caché evita consultar `/models` en cada request y reduce latencia.
 - `FOUR_BIT_MEMORY_RATIO` ajusta la estimación efectiva de vRAM cuando se usa cuantización 4-bit.
 - `ENABLE_LRU_EVICTION` habilita descarga de modelos menos usados cuando falta vRAM.
+- Los modelos cargados se conservan en caché; las solicitudes al mismo modelo reutilizan la instancia mientras la presión de VRAM no requiera desalojarla.
+- Si otro request está generando en el mismo dispositivo, Yaguarete espera hasta 230 segundos antes de responder que está ocupado.
 - `VRAM_ADMISSION_BUFFER_GB` reserva margen para evitar OOM por picos.
 - `DISABLE_MULTI_GPU_SPLIT=1` desactiva la distribución automática de modelos grandes entre GPUs (si experimentas errores de "tensors on different devices", actívalo).
 

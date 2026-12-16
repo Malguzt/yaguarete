@@ -6,6 +6,7 @@ from urllib import error as urllib_error
 from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 from transformers import AutoConfig
+from infrastructure.hybrid_completion import MODEL_ID
 
 
 from application.router.model_types import ModelComplexity, ModelDefinition, ModelProvider, ModelSpecialty
@@ -149,10 +150,20 @@ class ModelCatalog:
             ),
         ]
 
-        self._replace_local_models_from_llmfit_if_enabled()
+        hybrid_enabled = bool(os.getenv("YAGUARETE_LLAMA_CPP_URL", "").strip())
+        if hybrid_enabled:
+            self.models = [model for model in self.models if model.is_remote or not model.supports_generation]
+            self.models.insert(0, ModelDefinition(
+                huggingface_id=MODEL_ID, complexity=ModelComplexity.LARGE,
+                specialty=ModelSpecialty.GENERAL, estimated_vram_gb=0,
+                cost_per_1k_chars=0, provider=ModelProvider.LOCAL,
+            ))
+        else:
+            self._replace_local_models_from_llmfit_if_enabled()
         self._inject_dynamic_openrouter_models_if_enabled()
         self._apply_model_overrides_from_env()
-        self._prioritize_by_llmfit_if_enabled()
+        if not hybrid_enabled:
+            self._prioritize_by_llmfit_if_enabled()
 
     @staticmethod
     def _safe_float(value: object, default: float = 0.0) -> float:
