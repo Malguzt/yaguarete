@@ -250,9 +250,11 @@ class ModelCatalog:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
+        if urllib_parse.urlparse(endpoint).scheme not in {"http", "https"}:
+            raise ValueError(f"Unsupported URL scheme for endpoint: {endpoint}")
         request = urllib_request.Request(endpoint, headers=headers)
         try:
-            with urllib_request.urlopen(request, timeout=6.0) as response:
+            with urllib_request.urlopen(request, timeout=6.0) as response:  # nosec B310 - scheme validated (http/https only)
                 payload = json.loads(response.read().decode("utf-8"))
         except (urllib_error.URLError, TimeoutError, json.JSONDecodeError) as err:
             print(f"[WARNING] Failed to fetch dynamic OpenRouter models from {endpoint}: {err}")
@@ -546,8 +548,10 @@ class ModelCatalog:
         })
         endpoint = f"{llmfit_url.rstrip('/')}/api/v1/models/top?{query}"
 
+        if urllib_parse.urlparse(endpoint).scheme not in {"http", "https"}:
+            raise ValueError(f"Unsupported URL scheme for endpoint: {endpoint}")
         try:
-            with urllib_request.urlopen(endpoint, timeout=3.0) as response:
+            with urllib_request.urlopen(endpoint, timeout=3.0) as response:  # nosec B310 - scheme validated (http/https only)
                 payload = json.loads(response.read().decode("utf-8"))
         except (urllib_error.URLError, TimeoutError, json.JSONDecodeError) as err:
             print(f"[WARNING] LLMFit replacement fetch failed at {endpoint}: {err}")
@@ -656,8 +660,10 @@ class ModelCatalog:
         })
         endpoint = f"{llmfit_url.rstrip('/')}/api/v1/models/top?{query}"
 
+        if urllib_parse.urlparse(endpoint).scheme not in {"http", "https"}:
+            raise ValueError(f"Unsupported URL scheme for endpoint: {endpoint}")
         try:
-            with urllib_request.urlopen(endpoint, timeout=2.0) as response:
+            with urllib_request.urlopen(endpoint, timeout=2.0) as response:  # nosec B310 - scheme validated (http/https only)
                 payload = json.loads(response.read().decode("utf-8"))
         except (urllib_error.URLError, TimeoutError, json.JSONDecodeError) as err:
             print(f"[WARNING] LLMFit service unavailable at {endpoint}: {err}")

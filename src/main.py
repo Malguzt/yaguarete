@@ -33,6 +33,7 @@ app = create_app()
 
 
 if __name__ == "__main__":
+    import os
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=8001)
+    uvicorn.run(app, host=os.getenv("YAGUARETE_HOST", "127.0.0.1"), port=8001)

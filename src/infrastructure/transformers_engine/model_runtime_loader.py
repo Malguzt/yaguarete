@@ -1,5 +1,6 @@
 from typing import Callable, Dict, Optional, Tuple, Any
 import os
+import tempfile
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, AutoConfig
 from .model_catalog import ModelComplexity
@@ -161,7 +162,7 @@ class ModelRuntimeLoader:
         if should_use_auto_map:
             load_kwargs["device_map"] = "auto"
             load_kwargs["max_memory"] = self.profiler.generate_max_memory_mapping()
-            load_kwargs["offload_folder"] = "/tmp/donmingo-offload"
+            load_kwargs["offload_folder"] = os.getenv("YAGUARETE_OFFLOAD_DIR") or os.path.join(tempfile.gettempdir(), "donmingo-offload")
             load_kwargs["offload_state_dict"] = True
             used_auto_device_map = True
 
@@ -218,7 +219,7 @@ class ModelRuntimeLoader:
             "torch_dtype": torch.float16,
             "device_map": "auto",
             "max_memory": self.profiler.generate_max_memory_mapping(),
-            "offload_folder": "/tmp/donmingo-offload",
+            "offload_folder": os.getenv("YAGUARETE_OFFLOAD_DIR") or os.path.join(tempfile.gettempdir(), "donmingo-offload"),
             "offload_state_dict": True,
             "trust_remote_code": self.trust_remote_code_default,
         }
@@ -291,7 +292,7 @@ class ModelRuntimeLoader:
                     ),
                     "device_map": "auto",
                     "max_memory": self.profiler.generate_max_memory_mapping(),
-                    "offload_folder": "/tmp/donmingo-offload",
+                    "offload_folder": os.getenv("YAGUARETE_OFFLOAD_DIR") or os.path.join(tempfile.gettempdir(), "donmingo-offload"),
                     "offload_state_dict": True,
                     "trust_remote_code": self.trust_remote_code_default,
                 }

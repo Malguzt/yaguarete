@@ -27,6 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy installed Python packages from builder
 COPY --from=builder /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
+RUN pip install --no-cache-dir --upgrade 'pip>=26.2' 'setuptools>=84.1.0'
 
 # Copy application code
 COPY src ./src
